@@ -6,6 +6,7 @@ if (/^https:\/\/[^/]+\.github\.io$/.test(location.origin) || location.protocol =
     edoYigish: (bor, maxFayl, toliqTarix) => ipcRenderer.invoke('edo-yigish', bor, maxFayl, toliqTarix),
     edoOch: () => ipcRenderer.invoke('edo-och'),
     versiya: () => ipcRenderer.invoke('versiya'),
-    avtostart: yoq => ipcRenderer.invoke('avtostart', yoq)
+    avtostart: yoq => ipcRenderer.invoke('avtostart', yoq),
+    uygondi: cb => { if (typeof cb === 'function') ipcRenderer.on('uygondi', () => cb()); }
   });
 }

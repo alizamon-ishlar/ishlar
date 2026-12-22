@@ -1,6 +1,6 @@
 // Programma qobig'ini saqlab qo'yadi (ma'lumotlar har doim internetdan olinadi)
 // v4: push xabarlarni qabul qiladi
-const CACHE = 'ishlar-v13';
+const CACHE = 'ishlar-v16';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
   'ovoz/ijro.mp3', 'ovoz/murojaat.mp3', 'ovoz/malumot.mp3'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES).catch(() => {}))); self.skipWaiting(); });

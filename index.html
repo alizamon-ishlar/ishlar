@@ -324,6 +324,16 @@
   <main>
     <form id="f" onsubmit="return false" autocomplete="off">
       <input type="hidden" name="row">
+      <div class="card" id="qolCard">
+        <div class="lg">✍️ Qo'lyozmadan to'ldirish</div>
+        <div class="geo">
+          <div class="info" id="qolInfo">Ruchkada yozilgan ariza/qaydni suratga oling — agent maydonlarni o'zi to'ldiradi</div>
+          <button type="button" onclick="$('qolFayl').click()">📷 Rasm</button>
+        </div>
+        <input type="file" id="qolFayl" accept="image/*" capture="environment" class="hidden" onchange="qolOqi(this)">
+        <div style="margin-top:8px"><a href="#" onclick="havolalar();return false" style="font-size:13px;color:var(--pri2)">⚙️ API kalit — sozlamalarda</a></div>
+      </div>
+
       <div class="card">
         <div class="lg">Obyekt</div>
         <label>Obyekt manzili va nomlanishi <span class="req">*</span></label>
@@ -897,17 +907,25 @@ function edoChiz(){
 async function edoIshga(id){
   const e = EDO.find(x=>x.id===id); if (!e) return;
   band(true);
+  let qol = null, qolXato = '';
+  if (e.fayl_path && ls.get('claude_kalit')) {
+    toast('Ariza o\'qilmoqda (qo\'lyozma telefon)…', 60000);
+    try { qol = await edoQolOqi(e.fayl_path); } catch(x){ qolXato = x.message || String(x); }
+  }
   try {
     const [d] = await sb('/rest/v1/ishlar', { method:'POST', headers:{ Prefer:'return=representation' }, body:{
       obyekt: String(e.mazmun || (e.reg + ' — ' + (e.kimdan||''))).trim(),
       buyurtmachi: e.kimdan || null, ariza: e.reg || null,
+      telefon: (qol && qol.telefon) || null, hajm: (qol && qol.hajm) || null,
       kelgan: e.sana || (e.kelgan ? String(e.kelgan).slice(0,10) : null), muddat: e.muddat || null,
       izoh: 'EDO ' + (e.bolim==='murojaat'?'murojaat':'topshiriq') + ' ' + e.reg + (e.rez ? ': ' + e.rez : '')
     } });
     ishniKeshga(d);
     const [u] = await sb('/rest/v1/edo?id=eq.'+encodeURIComponent(id), { method:'PATCH', headers:{ Prefer:'return=representation' }, body:{ ish_id: d.id } });
     if (u) edoniKeshga(u);
-    toast('✓ Ishlar ro\'yxatiga qo\'shildi');
+    toast(qol && qol.telefon
+      ? '✓ Qo\'shildi. Telefon: ' + qol.telefon + (qol.ishonch === 'yuqori' ? '' : ' — raqamni tekshiring!')
+      : '✓ Ishlar ro\'yxatiga qo\'shildi' + (qolXato ? ' (telefon o\'qilmadi: ' + qolXato + ')' : (ls.get('claude_kalit') ? ' (telefon topilmadi)' : '')), 6000);
     rejim('ish'); chiz(); edoChiz(); ochForm(d.id);
   } catch(err){ toast('Qo\'shilmadi: '+(err.message||err), 4000); }
   band(false);
@@ -916,6 +934,7 @@ async function edoIshga(id){
 /* ---------- Forma ---------- */
 function ochForm(row){
   const f = $('f'); f.reset(); const e = F();
+  $('qolInfo').textContent = "Ruchkada yozilgan ariza/qaydni suratga oling — agent maydonlarni o'zi to'ldiradi";
   const r = row ? DATA.find(x=>x.row===row) : null;
   $('fTitle').textContent = r ? `№ ${r.n} — tahrirlash` : 'Yangi ish';
   if (r) {
@@ -967,6 +986,134 @@ function joylashuv(qolda){
     $('geoInfo').innerHTML = '<b style="color:var(--bad)">Lokatsiya olinmadi</b>' +
       (err.code===1 ? 'Brauzerga lokatsiya ruxsatini bering' : 'GPS ni yoqing va “Yangilash”ni bosing');
   }, { enableHighAccuracy:true, timeout:20000, maximumAge:0 });
+}
+
+
+/* ---------- Qo'lyozmani o'qish agenti (Claude vision) ---------- */
+const QOL_MODEL = 'claude-sonnet-5-5';
+function qolKalit(){
+  const k = ls.get('claude_kalit');
+  if (k) return k;
+  toast('Avval sozlamalarda Claude API kalitini kiriting', 4000);
+  havolalar();
+  return null;
+}
+function kalitSaqla(){
+  const el = $('claudeKalit'); const v = (el.value || '').trim();
+  if (!v) { toast('Kalitni yozing'); return; }
+  if (!/^sk-ant-/.test(v)) { toast('Kalit «sk-ant-» bilan boshlanishi kerak', 4000); return; }
+  ls.set('claude_kalit', v); el.value = ''; toast('✓ Kalit saqlandi'); havolaChiz();
+}
+function kalitOchir(){ ls.del('claude_kalit'); toast('Kalit o\'chirildi'); havolaChiz(); }
+function rasmKichik(file, maxPx=1800){
+  return new Promise((res, rej) => {
+    const u = URL.createObjectURL(file), im = new Image();
+    im.onload = () => {
+      const k = Math.min(1, maxPx / Math.max(im.width, im.height));
+      const c = document.createElement('canvas'); c.width = Math.round(im.width*k); c.height = Math.round(im.height*k);
+      c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
+      res(c.toDataURL('image/jpeg', 0.88).split(',')[1]);
+    };
+    im.onerror = () => { URL.revokeObjectURL(u); rej(new Error('Rasm ochilmadi')); };
+    im.src = u;
+  });
+}
+async function claudeChaq(bloklar, kalit){
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'content-type':'application/json', 'x-api-key': kalit, 'anthropic-version':'2023-06-01',
+               'anthropic-dangerous-direct-browser-access':'true' },
+    body: JSON.stringify({ model: QOL_MODEL, max_tokens: 1500, messages: [{ role:'user', content: bloklar }] })
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(r.status === 401 ? 'API kalit noto\'g\'ri (🔑 API kalit)' : (j.error && j.error.message) || ('Xato ' + r.status));
+  return (j.content || []).map(x => x.text || '').join('');
+}
+function telTozala(v){
+  let d = String(v == null ? '' : v).replace(/\D/g, '');
+  if (d.length === 12 && d.startsWith('998')) d = d.slice(3);
+  if (d.length !== 9) return null;
+  return '+998 ' + d.slice(0,2) + ' ' + d.slice(2,5) + ' ' + d.slice(5,7) + ' ' + d.slice(7);
+}
+// EDO hujjati (PDF) ichidagi qo'lda yozilgan telefonni o'qiydi. Xato bo'lsa null — "Ishga qo'shish" baribir ishlaydi.
+async function edoQolOqi(yol){
+  const kalit = ls.get('claude_kalit'); if (!kalit) return null;
+  const j = await sb('/storage/v1/object/sign/fayllar/'+yol, { method:'POST', body:{ expiresIn: 300 } });
+  const resp = await fetch(SB_URL + '/storage/v1' + (j.signedURL || j.signedUrl));
+  if (!resp.ok) throw new Error('Fayl olinmadi');
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  let b = ''; for (let i = 0; i < buf.length; i += 0x8000) b += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+  const buyruq = "Bu EDO hujjati: birinchi sahifa rezolyutsiya, keyingisi fuqaro/tashkilot arizasi (skan). Arizada telefon raqami " +
+    "ko'pincha 'Tel:' yonida QO'LDA yozilgan. FAQAT JSON qaytar: {\"telefon\": \"faqat raqamlar yoki null\", " +
+    "\"ishonch\": \"yuqori|orta|past\", \"hajm\": \"bino turi va qavatlari/maydoni qisqa (masalan: 1 qavatli savdo binosi, +1 qavat va mansard), qo'lda yozilgan bo'lsa ham; yo'q bo'lsa null\"}. " +
+    "Telefon bo'lmasa yoki o'qib bo'lmasa null qo'y, raqamni taxmin qilma. Bir nechta telefon bo'lsa vergul bilan ajrat.";
+  const t = await claudeChaq([
+    { type:'document', source:{ type:'base64', media_type:'application/pdf', data: btoa(b) } },
+    { type:'text', text: buyruq } ], kalit);
+  const m = t.match(/\{[\s\S]*\}/); if (!m) return null;
+  const d = JSON.parse(m[0]);
+  const raqamlar = String(d.telefon == null ? '' : d.telefon).split(/[,;]/).map(telTozala).filter(Boolean);
+  return { telefon: raqamlar.join(', ') || null, ishonch: d.ishonch || '', hajm: d.hajm || null };
+}
+
+// Eski ishlar: EDO hujjati (PDF) bor, lekin telefon yoki hajm bo'sh — qo'lyozmadan to'ldiradi
+async function telefonTuldir(){
+  if (telefonTuldir._ish) return;
+  const kalit = ls.get('claude_kalit'); if (!kalit) { toast('Avval API kalitni kiriting'); return; }
+  const korilgan = new Set(ls.get('qol_korilgan_'+UID()) || []);
+  const nomzod = EDO.filter(e => e.ish_id && e.fayl_path && !korilgan.has(e.id))
+    .map(e => ({ e, ish: DATA.find(x => x.row === e.ish_id) }))
+    .filter(x => x.ish && (!x.ish.telefon || !x.ish.hajm));
+  if (!nomzod.length) { toast('To\'ldiriladigan eski ish yo\'q', 4000); return; }
+  if (!confirm(nomzod.length + ' ta ish uchun hujjat o\'qiladi (har biri uchun API so\'rovi). Davom etamizmi?')) return;
+  telefonTuldir._ish = true; let tuldi = 0, xato = 0;
+  try {
+    for (let i = 0; i < nomzod.length; i++) {
+      const { e, ish } = nomzod[i];
+      toast('Qo\'lyozma o\'qilmoqda ' + (i+1) + '/' + nomzod.length + '…', 120000);
+      try {
+        const q = await edoQolOqi(e.fayl_path);
+        korilgan.add(e.id);
+        const body = {};
+        if (q && q.telefon && !ish.telefon) body.telefon = q.telefon;
+        if (q && q.hajm && !ish.hajm) body.hajm = q.hajm;
+        if (Object.keys(body).length) {
+          const [d] = await sb('/rest/v1/ishlar?id=eq.'+ish.row, { method:'PATCH', headers:{ Prefer:'return=representation' }, body });
+          if (d) { ishniKeshga(d); tuldi++; }
+        }
+      } catch(x){ xato++; if (/kalit/i.test(x.message||'')) break; }
+    }
+  } finally { telefonTuldir._ish = false; ls.set('qol_korilgan_'+UID(), [...korilgan]); }
+  chiz();
+  toast('✓ ' + tuldi + ' ta ish to\'ldirildi' + (xato ? ', ' + xato + ' tasida xato' : '') + '. Raqamlarni tekshirib chiqing.', 8000);
+}
+async function qolOqi(el){
+  const file = el.files && el.files[0]; el.value = ''; if (!file) return;
+  const kalit = qolKalit(); if (!kalit) return;
+  band(true); $('qolInfo').textContent = 'O\'qilmoqda…';
+  try {
+    const b64 = await rasmKichik(file);
+    const buyruq = "Bu rasmda qo'lda (ruchkada) yozilgan matn bor — o'zbek (lotin yoki kirill) yoki rus tilida. " +
+      "Undan quyidagi maydonlarni ajrat va FAQAT JSON qaytar (boshqa matn yo'q). Rasmda yo'q yoki o'qib bo'lmaydigan maydon uchun null qo'y, taxmin qilma. " +
+      "Maydonlar: obyekt (manzil va nomi), hajm (bino turi va qavatlari/maydoni), buyurtmachi, telefon, ariza (ariza raqami), xulosa (xulosa raqami), " +
+      "kelgan (YYYY-MM-DD), muddat (YYYY-MM-DD), shartnoma (raqami), shSana (YYYY-MM-DD), summa (faqat raqam), tushgan (faqat raqam), " +
+      "izoh (qolgan muhim qaydlar), shubhali (o'qishda ishonchsiz bo'lgan maydon nomlari ro'yxati). Matnni lotin yozuvida yoz.";
+    const t = await claudeChaq([
+      { type:'image', source:{ type:'base64', media_type:'image/jpeg', data:b64 } },
+      { type:'text', text: buyruq } ], kalit);
+    const m = t.match(/\{[\s\S]*\}/); if (!m) throw new Error('Javob tushunarsiz');
+    const d = JSON.parse(m[0]), e = F(); let n = 0;
+    const qo = (k, v) => { if (v == null || v === '' || !e[k]) return; if (e[k].value && e[k].value.trim() && k !== 'kelgan') return; e[k].value = v; n++; };
+    ['obyekt','hajm','buyurtmachi','telefon','ariza','xulosa','muddat','shartnoma','shSana','izoh'].forEach(k => qo(k, d[k]));
+    if (d.kelgan) { e.kelgan.value = d.kelgan; n++; }
+    ['summa','tushgan'].forEach(k => { const v = num(d[k]); if (v != null && !e[k].value) { e[k].value = v.toLocaleString('ru-RU'); n++; } });
+    qoldiqHisob();
+    const sh = Array.isArray(d.shubhali) && d.shubhali.length ? ' Tekshiring: ' + d.shubhali.join(', ') + '.' : '';
+    $('qolInfo').innerHTML = '<b>✓ ' + n + ' ta maydon to\'ldirildi</b>Hammasini ko\'zdan kechirib, so\'ng “Saqlash”ni bosing.' + esc(sh);
+  } catch(err){
+    $('qolInfo').textContent = 'O\'qib bo\'lmadi: ' + (err.message || err);
+  }
+  band(false);
 }
 
 const sanaN = v => v ? v : null;
@@ -1222,6 +1369,13 @@ function havolaChiz(){
     HAVOLALAR.filter(g => admin || !g[2]).map(([sar, ro]) => `<div class="hguruh"><h3>${esc(sar.toUpperCase())}</h3>` +
       ro.filter(h => admin || !h[4]).map(([ik, nom, url, iz]) => `<a class="havola" href="${esc(url)}" target="_blank" rel="noopener">
         <span class="ik">${ik}</span><span class="mt"><b>${esc(nom)}</b><small>${esc(iz||url)}</small></span><span class="ok">›</span></a>`).join('') + '</div>').join('') +
+    `<div class="hguruh"><h3>🤖 AI AGENT (QO'LYOZMA O'QISH)</h3>
+      <div class="havola"><span class="ik">🔑</span><span class="mt"><b>Claude (Anthropic) kaliti: ${ls.get('claude_kalit') ? 'saqlangan ✓' : 'kiritilmagan'}</b>
+        <small>Faqat shu qurilmada saqlanadi. Har qurilmada (kompyuter, telefon) alohida kiritiladi.</small></span></div>
+      <div class="havola" style="gap:8px"><input id="claudeKalit" type="password" autocomplete="off" placeholder="sk-ant-..." style="flex:1;min-width:0;padding:10px;border:1px solid var(--line);border-radius:10px;font-size:15px">
+        <button class="nusxa" onclick="kalitSaqla()">Saqlash</button></div>
+      ${ls.get('claude_kalit') ? `<a class="havola" href="#" onclick="telefonTuldir();return false"><span class="ik">📞</span><span class="mt"><b>Eski ishlarning telefon va bino turini to'ldirish</b><small>EDO hujjatidagi qo'lyozmadan o'qiydi (faqat bo'sh maydonlarga yozadi)</small></span><span class="ok">›</span></a>
+      <a class="havola" href="#" onclick="kalitOchir();return false"><span class="ik">🗑</span><span class="mt"><b>Kalitni o'chirish</b></span></a>` : ''}</div>` +
     `<div class="hguruh"><h3>🧩 CHROME KENGAYTMASI</h3>
       <div class="havola"><span class="ik">🧩</span><span class="mt"><b>EDO → Alizamon ishlar</b>
         <small>Kompyuterda manzil qatoriga yozing: chrome://extensions</small></span>
@@ -1327,6 +1481,7 @@ async function edoSinxron(qolda){
 }
 if (DESK) {
   setTimeout(() => edoSinxron(), 15000);
+  if (DESK.uygondi) DESK.uygondi(() => edoSinxron());   // kompyuter uyqudan uyg'onganda darhol
   setInterval(() => edoSinxron(), EDO_DAQIQA * 60000);
 }
 

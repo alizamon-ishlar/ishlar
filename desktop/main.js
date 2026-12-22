@@ -5,7 +5,7 @@
  *    shu oynadan hujjatlarni oladi (edo-yigish.js) va saytga beradi, sayt esa bazaga yozadi.
  *  • Oyna yopilsa, dastur fonda (soat yonida) ishlashda davom etadi.
  */
-const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage, session, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -17,6 +17,12 @@ const IKON = path.join(__dirname, 'build', 'icon.png');
 
 let win = null, edoWin = null, tray = null, chiqilsin = false;
 
+// EDO "Electron/…" va dastur nomi bor User-Agent'ni rad etishi yoki yuklanmay qotib qolishi mumkin.
+// Shuning uchun oddiy Chrome kabi ko'rinamiz (versiya Electron ichidagi Chromium'dan olinadi).
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+  'Chrome/' + process.versions.chrome + ' Safari/537.36';
+app.userAgentFallback = CHROME_UA;
+
 if (!app.requestSingleInstanceLock()) { app.quit(); }
 app.on('second-instance', () => korsat());
 app.setAppUserModelId('uz.alizamon.ishlar');
@@ -26,6 +32,28 @@ app.on('certificate-error', (e, _wc, url, _err, _cert, cb) => {
   try { if (['127.0.0.1', 'localhost'].includes(new URL(url).hostname)) { e.preventDefault(); return cb(true); } } catch (x) {}
   cb(false);
 });
+
+
+// EDO "sessiya" cookie'lari (muddatsiz) dastur yopilganda yo'qoladi — shuning uchun kompyuter o'chib yonganda
+// qayta kirish kerak bo'lardi. Ularga 30 kunlik muddat beramiz, shunda kirish saqlanib qoladi.
+function kirishniSaqla() {
+  const ses = session.fromPartition('persist:edo');
+  ses.cookies.on('changed', (_e, c, _cause, removed) => {
+    if (removed || !c.session) return;
+    try {
+      const host = String(c.domain || '').replace(/^\./, '');
+      if (!host) return;
+      ses.cookies.set({
+        url: (c.secure ? 'https://' : 'http://') + host + (c.path || '/'),
+        name: c.name, value: c.value, domain: c.domain, path: c.path || '/',
+        secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: c.sameSite || 'unspecified',
+        expirationDate: Math.floor(Date.now() / 1000) + 30 * 86400
+      }).catch(() => {});
+    } catch (e) {}
+  });
+  // Yopilishdan oldin diskka yozib qo'yamiz
+  app.on('before-quit', () => { try { ses.cookies.flushStore(); } catch (e) {} });
+}
 
 function korsat() {
   if (!win || win.isDestroyed()) return asosiyOyna(true);
@@ -54,6 +82,10 @@ function asosiyOyna(koringsin) {
   });
   win.setMenuBarVisibility(false);
   win.loadURL(APP_URL);
+  // Windows endi yongan, internet hali ulanmagan bo'lishi mumkin — 15 soniyada qayta urinadi
+  win.webContents.on('did-fail-load', (_e, code, _d, _u, asosiy) => {
+    if (asosiy && code !== -3) setTimeout(() => { if (win && !win.isDestroyed()) win.loadURL(APP_URL); }, 15000);
+  });
   win.once('ready-to-show', () => { if (koringsin) win.show(); });
   // Fayl (PDF) havolalari dastur ichida ochiladi; boshqa saytlar — brauzerda
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -83,7 +115,16 @@ function edoOyna(koringsin, url) {
       webPreferences: { partition: 'persist:edo', contextIsolation: true, backgroundThrottling: false }
     });
     edoWin.setMenuBarVisibility(false);
-    edoWin.loadURL(url || EDO_URL);
+    edoWin.webContents.setUserAgent(CHROME_UA);
+    // Eski kesh / service worker EDO yangilangandan keyin yuklanishni buzadi — har safar tozalaymiz
+    // (cookie va localStorage'ga tegmaymiz, kirish saqlanib qoladi)
+    const edoSes = edoWin.webContents.session;
+    edoSes.clearCache().then(() => edoSes.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] }))
+      .catch(() => {}).finally(() => { if (edoWin && !edoWin.isDestroyed()) edoWin.loadURL(url || EDO_URL); });
+    // Yuklanmasa (tarmoq/server xatosi) — 15 soniyadan keyin qayta urinadi
+    edoWin.webContents.on('did-fail-load', (_e, code, _d, _u, asosiy) => {
+      if (asosiy && code !== -3) setTimeout(() => { if (edoWin && !edoWin.isDestroyed()) edoWin.loadURL(EDO_URL); }, 15000);
+    });
     edoWin.webContents.setWindowOpenHandler(() => ({ action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true } }));
     edoWin.on('close', e => { if (!chiqilsin) { e.preventDefault(); edoWin.hide(); } });
   } else if (url) {
@@ -147,9 +188,16 @@ app.whenReady().then(() => {
     app.setLoginItemSettings({ openAtLogin: true, args: ['--yashirin'] });
     try { fs.writeFileSync(birinchi, new Date().toISOString()); } catch (e) {}
   }
+  kirishniSaqla();
   trayQur();
   asosiyOyna(!yashirin);
   edoOyna(false);                      // EDO sessiyasi tayyor tursin
+  // Kompyuter uyqudan uyg'onganda / qulfdan chiqqanda — 10 daqiqa kutmasdan darhol tekshirsin
+  const uygondi = () => setTimeout(() => {
+    if (win && !win.isDestroyed()) win.webContents.send('uygondi');
+  }, 20000);                           // internet ulanib olishi uchun 20 soniya
+  powerMonitor.on('resume', uygondi);
+  powerMonitor.on('unlock-screen', uygondi);
 });
 app.on('before-quit', () => { chiqilsin = true; });
 app.on('window-all-closed', e => { if (!chiqilsin) e.preventDefault(); });
